@@ -1,0 +1,51 @@
+-- =====================================================================
+--  FILTER BY CITY
+--  Type the city name in Hebrew between the quotes, then click Run.
+--  Example   DECLARE CITY STRING DEFAULT 'חיפה';
+--  English also works (any case, e.g. 'Shahar').
+--  Leave it empty ('') to see one row per city, plus an (all cities) row on top.
+-- =====================================================================
+DECLARE CITY STRING DEFAULT '';
+
+-- ---- nothing to edit below this line --------------------------------
+-- v2.0.0 adoption (gh issue #104).
+-- users_with_version users that report any app version. Users with no version
+-- are left out, so pct = of the users whose version we know, how many are on 2.0.0.
+-- A user counts under their first city.
+
+IF TRIM(CITY) != '' AND NOT EXISTS (
+  SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  WHERE LOWER(TRIM(CITY)) IN (LOWER(hebrewName), LOWER(englishName), LOWER(cityId))
+) THEN
+  RAISE USING MESSAGE = FORMAT(City '%s' not found. Check the spelling (Hebrew name as shown in the app)., TRIM(CITY));
+END IF;
+
+WITH v AS (
+  SELECT
+    COALESCE(c.hebrewName, u.cityId, '(no city)') AS city_he,
+    c.englishName AS city_en,
+    STARTS_WITH(u.appVersion, '2.0.0') AS on_v2
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.users_latest` u
+  LEFT JOIN `mod-gem-ale-netzcore-prd-1.analytics.cities_latest` c USING (cityId)
+  WHERE NOT COALESCE(u.isDeleted, FALSE)
+    AND COALESCE(TRIM(u.appVersion), '') != ''
+    AND (TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(u.cityId)))
+),
+grouped AS (
+  SELECT '(all cities)' AS city_he, CAST(NULL AS STRING) AS city_en, COUNT() AS total, COUNTIF(on_v2) AS on_v2, 0 AS sort_group
+  FROM v
+  HAVING TRIM(CITY) = ''
+  UNION ALL
+  SELECT city_he, ANY_VALUE(city_en), COUNT(), COUNTIF(on_v2), 1
+  FROM v
+  GROUP BY city_he
+)
+SELECT
+  city_he AS city,
+  city_en,
+  total AS users_with_version,
+  on_v2 AS on_v2_0_0,
+  total - on_v2 AS not_yet_on_v2_0_0,
+  ROUND(100  SAFE_DIVIDE(on_v2, total), 1) AS pct_on_v2_0_0
+FROM grouped
+ORDER BY sort_group, on_v2_0_0 DESC, users_with_version DESC, city_he;
