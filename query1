@@ -1,0 +1,98 @@
+-- =====================================================================
+--  FILTER BY CITY
+--  Type the city name in Hebrew between the quotes, then click Run.
+--  Example:   DECLARE CITY STRING DEFAULT 'חיפה';
+--  English also works (any case, e.g. 'Shahar').
+--  Leave it empty ('') to see every city, plus "(all cities)" rows on top.
+-- =====================================================================
+DECLARE CITY STRING DEFAULT '';
+
+-- ---- nothing to edit below this line --------------------------------
+-- v2.0.0 adoption (gh issue #104) - per city, with a per-role breakdown.
+--
+-- For every city:
+--   * one "(all roles)" row with the city totals. Each user counts once.
+--   * one row per role: how many of the city's users hold that role, how many
+--     of them are on 2.0.0, and what share of the city's 2.0.0 users they are
+--     (pct_of_city_v2_0_0).
+-- The "(all cities)" rows on top give the same numbers across all cities.
+--
+-- A user belongs to a city through a role with exactly one city
+-- (multi-city roles are skipped). Roles with the same name in different
+-- tenants are merged.
+-- A user with two roles in the same city counts once in the city total but
+-- in both role rows, so role rows can add up to more than the total.
+-- Only users on 1.0.46, 1.0.47 or 2.0.0 count; older versions and users with
+-- no version are left out.
+
+IF TRIM(CITY) != '' AND NOT EXISTS (
+  SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  WHERE LOWER(TRIM(CITY)) IN (LOWER(hebrewName), LOWER(englishName), LOWER(cityId))
+) THEN
+  RAISE USING MESSAGE = FORMAT("City '%s' not found. Check the spelling (Hebrew name as shown in the app).", TRIM(CITY));
+END IF;
+
+WITH cities AS (
+  -- one row per city, so the join below can never duplicate users
+  SELECT cityId, ANY_VALUE(hebrewName) AS hebrewName, ANY_VALUE(englishName) AS englishName
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  GROUP BY cityId
+),
+user_city AS (
+  SELECT DISTINCT
+    u.id,
+    r.cityIds[OFFSET(0)] AS cityId,
+    COALESCE(r.roleName, r.roleId, '(unknown role)') AS role_name,
+    STARTS_WITH(u.appVersion, '2.0.0') AS on_v2
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.users_latest` u, UNNEST(u.roles) r
+  WHERE NOT COALESCE(u.isDeleted, FALSE)
+    AND (STARTS_WITH(u.appVersion, '2.0.0')
+      OR STARTS_WITH(u.appVersion, '1.0.47')
+      OR STARTS_WITH(u.appVersion, '1.0.46'))
+    AND ARRAY_LENGTH(r.cityIds) = 1
+),
+v AS (
+  SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
+  FROM user_city uc
+  LEFT JOIN cities c USING (cityId)
+  WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId))
+),
+grouped AS (
+  -- all cities, all roles
+  SELECT 0 AS sort_group, '(all cities)' AS city_key, '(all cities)' AS city_he, CAST(NULL AS STRING) AS city_en,
+         '(all roles)' AS role_name, TRUE AS is_total,
+         COUNT(DISTINCT id) AS total, COUNT(DISTINCT IF(on_v2, id, NULL)) AS on_v2
+  FROM v
+  HAVING TRIM(CITY) = ''
+  UNION ALL
+  -- all cities, per role
+  SELECT 0, '(all cities)', '(all cities)', NULL, role_name, FALSE,
+         COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
+  FROM v
+  WHERE TRIM(CITY) = ''
+  GROUP BY role_name
+  UNION ALL
+  -- per city, all roles
+  SELECT 1, cityId, ANY_VALUE(city_he), ANY_VALUE(city_en), '(all roles)', TRUE,
+         COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
+  FROM v
+  GROUP BY cityId
+  UNION ALL
+  -- per city, per role
+  SELECT 1, cityId, ANY_VALUE(city_he), ANY_VALUE(city_en), role_name, FALSE,
+         COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
+  FROM v
+  GROUP BY cityId, role_name
+)
+SELECT
+  city_he AS city,
+  city_en,
+  role_name AS role,
+  total AS users_on_1_0_46_47_or_2_0_0,
+  on_v2 AS on_v2_0_0,
+  ROUND(100 * SAFE_DIVIDE(on_v2, total), 1) AS pct_on_v2_0_0,
+  IF(is_total, NULL,
+     ROUND(100 * SAFE_DIVIDE(on_v2, MAX(IF(is_total, on_v2, NULL)) OVER (PARTITION BY city_key)), 1)
+  ) AS pct_of_city_v2_0_0
+FROM grouped
+ORDER BY sort_group, city_he, city_key, is_total DESC, on_v2_0_0 DESC, role;
