@@ -10,22 +10,26 @@ DECLARE CITY STRING DEFAULT '';
 -- ---- nothing to edit below this line --------------------------------
 -- v2.0.0 adoption (gh issue #104) - one row per city, one column per role.
 --
--- Fixed columns: city, city_en, users_on_1_0_46_47_or_2_0_0, on_v2_0_0,
--- pct_on_v2_0_0. Then one column per role: how many of the city's 2.0.0
--- users have that role. Example: 90 updated in a city, 60 of them are
--- fighters -> the "לוחם" column shows 60.
--- Role columns are built from the data, so a new role gets a column on its
--- own. Busiest roles come first. ״ in a role name becomes ' (BigQuery does
--- not allow ״ in column names).
+-- on_v2_0_0_of_users = "updated/total" for the whole city: users on 2.0.0 out
+-- of the city's users (e.g. 8/10). pct_on_v2_0_0 is the same as a percent.
+-- Each role column is "updated/total" for that role in the city: e.g. 8/10 in
+-- "לוחם" means 10 fighters in the city, 8 of them on 2.0.0. Empty = nobody
+-- in the city has that role.
+-- The first row, "(all cities)", is the total across all cities.
+--
+-- The role list is fixed (BigQuery needs column names up front). A role that
+-- is not on the list is counted in the last column, "תפקיד אחר"; if it is
+-- not empty, a new role was added and should get its own column here.
+-- ״ in a role name is written as ' in the column name (BigQuery does not
+-- allow ״ in column names).
+-- A user with two roles in the same city counts once in the city total but
+-- in both role columns, so role columns can add up to more than the total.
 --
 -- A user belongs to a city through a role with exactly one city
 -- (multi-city roles are skipped). Roles with the same name in different
 -- tenants are merged.
--- A user with two roles in the same city counts once in on_v2_0_0 but in
--- both role columns, so role columns can add up to more than on_v2_0_0.
 -- Only users on 1.0.46, 1.0.47 or 2.0.0 count; older versions and users with
 -- no version are left out.
-DECLARE role_cols STRING;
 
 IF TRIM(CITY) != '' AND NOT EXISTS (
   SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
@@ -34,7 +38,6 @@ IF TRIM(CITY) != '' AND NOT EXISTS (
   RAISE USING MESSAGE = FORMAT("City '%s' not found. Check the spelling (Hebrew name as shown in the app).", TRIM(CITY));
 END IF;
 
-CREATE TEMP TABLE v AS
 WITH cities AS (
   -- one row per city, so the join below can never duplicate users
   SELECT cityId, ANY_VALUE(hebrewName) AS hebrewName, ANY_VALUE(englishName) AS englishName
@@ -53,48 +56,138 @@ user_city AS (
       OR STARTS_WITH(u.appVersion, '1.0.47')
       OR STARTS_WITH(u.appVersion, '1.0.46'))
     AND ARRAY_LENGTH(r.cityIds) = 1
-)
-SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
-FROM user_city uc
-LEFT JOIN cities c USING (cityId)
-WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId));
-
--- One "COUNT(...) AS `role`" per role, busiest role first.
-SET role_cols = (
-  SELECT IFNULL(STRING_AGG(
-    FORMAT(",\n    COUNT(DISTINCT IF(on_v2 AND role_name = %T, id, NULL)) AS `%s`",
-           role_name,
-           REGEXP_REPLACE(REPLACE(REPLACE(role_name, '״', "'"), '"', "'"), r"[^\p{L}\p{M}\p{N} _'\-]", '')),
-    '' ORDER BY n_v2 DESC, role_name), '')
-  FROM (
-    SELECT role_name, COUNT(DISTINCT IF(on_v2, id, NULL)) AS n_v2
-    FROM v
-    GROUP BY role_name
-  )
-);
-
-EXECUTE IMMEDIATE FORMAT("""
-SELECT * EXCEPT (sort_group)
-FROM (
-  SELECT
-    0 AS sort_group,
-    '(all cities)' AS city,
-    CAST(NULL AS STRING) AS city_en,
-    COUNT(DISTINCT id) AS users_on_1_0_46_47_or_2_0_0,
-    COUNT(DISTINCT IF(on_v2, id, NULL)) AS on_v2_0_0,
-    ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1) AS pct_on_v2_0_0%s
-  FROM v
-  HAVING TRIM(@city) = ''
+),
+v AS (
+  SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
+  FROM user_city uc
+  LEFT JOIN cities c USING (cityId)
+  WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId))
+),
+known_roles AS (
+  SELECT [
+      'לוחם',
+      'תושב',
+      'מפקד כיתת כוננות',
+      'סגן מפקד כיתת כוננות',
+      'חבר צח״י',
+      'סגן רבש״צ',
+      'צוות רפואי',
+      'חמליסט',
+      'רבש״צ - חמל',
+      'לוחם מקפיץ',
+      'מפקד מחלקת הגנה',
+      'רבש״צ',
+      'מפקד כיתת כוננות - חמל',
+      'סגן מפקד מחלקת הגנה',
+      'קלע',
+      'חילוץ והצלה',
+      'לוחם יחידת ניוד',
+      'משקב״ט מג״ב',
+      'מב״ס',
+      'שדכן',
+      'חמ״ל צח״י',
+      'חמ״ל יישובי',
+      'חמ״ל כיתת כוננות',
+      'פיקוד משטרה',
+      'לוחם חביר',
+      'מוקד',
+      'קב״ט מועצה',
+      'שומר',
+      'מ״פ',
+      'רבש״צ חביר',
+      'מפקד הגמ״ר צפייה',
+      'חפ״ק',
+      'מדריך',
+      'מפקד הגמ״ר',
+      'חטיבה',
+      'מנהל מבצעי'
+  ] AS names
+),
+-- every user once under their city, and once more under "(all cities)"
+base AS (
+  SELECT 1 AS sort_group, cityId AS city_key, city_he, city_en, id, on_v2, role_name FROM v
   UNION ALL
-  SELECT
-    1,
-    ANY_VALUE(city_he),
-    ANY_VALUE(city_en),
-    COUNT(DISTINCT id),
-    COUNT(DISTINCT IF(on_v2, id, NULL)),
-    ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1)%s
-  FROM v
-  GROUP BY cityId
+  SELECT 0, '(all cities)', '(all cities)', NULL, id, on_v2, role_name FROM v WHERE TRIM(CITY) = ''
 )
-ORDER BY sort_group, city
-""", role_cols, role_cols) USING CITY AS city;
+SELECT
+  ANY_VALUE(city_he) AS city,
+  ANY_VALUE(city_en) AS city_en,
+  FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)) AS on_v2_0_0_of_users,
+  ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1) AS pct_on_v2_0_0,
+  IF(COUNT(DISTINCT IF(role_name = 'לוחם', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'לוחם', id, NULL)), COUNT(DISTINCT IF(role_name = 'לוחם', id, NULL)))) AS `לוחם`,
+  IF(COUNT(DISTINCT IF(role_name = 'תושב', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'תושב', id, NULL)), COUNT(DISTINCT IF(role_name = 'תושב', id, NULL)))) AS `תושב`,
+  IF(COUNT(DISTINCT IF(role_name = 'מפקד כיתת כוננות', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מפקד כיתת כוננות', id, NULL)), COUNT(DISTINCT IF(role_name = 'מפקד כיתת כוננות', id, NULL)))) AS `מפקד כיתת כוננות`,
+  IF(COUNT(DISTINCT IF(role_name = 'סגן מפקד כיתת כוננות', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'סגן מפקד כיתת כוננות', id, NULL)), COUNT(DISTINCT IF(role_name = 'סגן מפקד כיתת כוננות', id, NULL)))) AS `סגן מפקד כיתת כוננות`,
+  IF(COUNT(DISTINCT IF(role_name = 'חבר צח״י', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חבר צח״י', id, NULL)), COUNT(DISTINCT IF(role_name = 'חבר צח״י', id, NULL)))) AS `חבר צח'י`,
+  IF(COUNT(DISTINCT IF(role_name = 'סגן רבש״צ', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'סגן רבש״צ', id, NULL)), COUNT(DISTINCT IF(role_name = 'סגן רבש״צ', id, NULL)))) AS `סגן רבש'צ`,
+  IF(COUNT(DISTINCT IF(role_name = 'צוות רפואי', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'צוות רפואי', id, NULL)), COUNT(DISTINCT IF(role_name = 'צוות רפואי', id, NULL)))) AS `צוות רפואי`,
+  IF(COUNT(DISTINCT IF(role_name = 'חמליסט', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חמליסט', id, NULL)), COUNT(DISTINCT IF(role_name = 'חמליסט', id, NULL)))) AS `חמליסט`,
+  IF(COUNT(DISTINCT IF(role_name = 'רבש״צ - חמל', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'רבש״צ - חמל', id, NULL)), COUNT(DISTINCT IF(role_name = 'רבש״צ - חמל', id, NULL)))) AS `רבש'צ - חמל`,
+  IF(COUNT(DISTINCT IF(role_name = 'לוחם מקפיץ', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'לוחם מקפיץ', id, NULL)), COUNT(DISTINCT IF(role_name = 'לוחם מקפיץ', id, NULL)))) AS `לוחם מקפיץ`,
+  IF(COUNT(DISTINCT IF(role_name = 'מפקד מחלקת הגנה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מפקד מחלקת הגנה', id, NULL)), COUNT(DISTINCT IF(role_name = 'מפקד מחלקת הגנה', id, NULL)))) AS `מפקד מחלקת הגנה`,
+  IF(COUNT(DISTINCT IF(role_name = 'רבש״צ', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'רבש״צ', id, NULL)), COUNT(DISTINCT IF(role_name = 'רבש״צ', id, NULL)))) AS `רבש'צ`,
+  IF(COUNT(DISTINCT IF(role_name = 'מפקד כיתת כוננות - חמל', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מפקד כיתת כוננות - חמל', id, NULL)), COUNT(DISTINCT IF(role_name = 'מפקד כיתת כוננות - חמל', id, NULL)))) AS `מפקד כיתת כוננות - חמל`,
+  IF(COUNT(DISTINCT IF(role_name = 'סגן מפקד מחלקת הגנה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'סגן מפקד מחלקת הגנה', id, NULL)), COUNT(DISTINCT IF(role_name = 'סגן מפקד מחלקת הגנה', id, NULL)))) AS `סגן מפקד מחלקת הגנה`,
+  IF(COUNT(DISTINCT IF(role_name = 'קלע', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'קלע', id, NULL)), COUNT(DISTINCT IF(role_name = 'קלע', id, NULL)))) AS `קלע`,
+  IF(COUNT(DISTINCT IF(role_name = 'חילוץ והצלה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חילוץ והצלה', id, NULL)), COUNT(DISTINCT IF(role_name = 'חילוץ והצלה', id, NULL)))) AS `חילוץ והצלה`,
+  IF(COUNT(DISTINCT IF(role_name = 'לוחם יחידת ניוד', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'לוחם יחידת ניוד', id, NULL)), COUNT(DISTINCT IF(role_name = 'לוחם יחידת ניוד', id, NULL)))) AS `לוחם יחידת ניוד`,
+  IF(COUNT(DISTINCT IF(role_name = 'משקב״ט מג״ב', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'משקב״ט מג״ב', id, NULL)), COUNT(DISTINCT IF(role_name = 'משקב״ט מג״ב', id, NULL)))) AS `משקב'ט מג'ב`,
+  IF(COUNT(DISTINCT IF(role_name = 'מב״ס', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מב״ס', id, NULL)), COUNT(DISTINCT IF(role_name = 'מב״ס', id, NULL)))) AS `מב'ס`,
+  IF(COUNT(DISTINCT IF(role_name = 'שדכן', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'שדכן', id, NULL)), COUNT(DISTINCT IF(role_name = 'שדכן', id, NULL)))) AS `שדכן`,
+  IF(COUNT(DISTINCT IF(role_name = 'חמ״ל צח״י', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חמ״ל צח״י', id, NULL)), COUNT(DISTINCT IF(role_name = 'חמ״ל צח״י', id, NULL)))) AS `חמ'ל צח'י`,
+  IF(COUNT(DISTINCT IF(role_name = 'חמ״ל יישובי', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חמ״ל יישובי', id, NULL)), COUNT(DISTINCT IF(role_name = 'חמ״ל יישובי', id, NULL)))) AS `חמ'ל יישובי`,
+  IF(COUNT(DISTINCT IF(role_name = 'חמ״ל כיתת כוננות', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חמ״ל כיתת כוננות', id, NULL)), COUNT(DISTINCT IF(role_name = 'חמ״ל כיתת כוננות', id, NULL)))) AS `חמ'ל כיתת כוננות`,
+  IF(COUNT(DISTINCT IF(role_name = 'פיקוד משטרה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'פיקוד משטרה', id, NULL)), COUNT(DISTINCT IF(role_name = 'פיקוד משטרה', id, NULL)))) AS `פיקוד משטרה`,
+  IF(COUNT(DISTINCT IF(role_name = 'לוחם חביר', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'לוחם חביר', id, NULL)), COUNT(DISTINCT IF(role_name = 'לוחם חביר', id, NULL)))) AS `לוחם חביר`,
+  IF(COUNT(DISTINCT IF(role_name = 'מוקד', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מוקד', id, NULL)), COUNT(DISTINCT IF(role_name = 'מוקד', id, NULL)))) AS `מוקד`,
+  IF(COUNT(DISTINCT IF(role_name = 'קב״ט מועצה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'קב״ט מועצה', id, NULL)), COUNT(DISTINCT IF(role_name = 'קב״ט מועצה', id, NULL)))) AS `קב'ט מועצה`,
+  IF(COUNT(DISTINCT IF(role_name = 'שומר', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'שומר', id, NULL)), COUNT(DISTINCT IF(role_name = 'שומר', id, NULL)))) AS `שומר`,
+  IF(COUNT(DISTINCT IF(role_name = 'מ״פ', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מ״פ', id, NULL)), COUNT(DISTINCT IF(role_name = 'מ״פ', id, NULL)))) AS `מ'פ`,
+  IF(COUNT(DISTINCT IF(role_name = 'רבש״צ חביר', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'רבש״צ חביר', id, NULL)), COUNT(DISTINCT IF(role_name = 'רבש״צ חביר', id, NULL)))) AS `רבש'צ חביר`,
+  IF(COUNT(DISTINCT IF(role_name = 'מפקד הגמ״ר צפייה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מפקד הגמ״ר צפייה', id, NULL)), COUNT(DISTINCT IF(role_name = 'מפקד הגמ״ר צפייה', id, NULL)))) AS `מפקד הגמ'ר צפייה`,
+  IF(COUNT(DISTINCT IF(role_name = 'חפ״ק', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חפ״ק', id, NULL)), COUNT(DISTINCT IF(role_name = 'חפ״ק', id, NULL)))) AS `חפ'ק`,
+  IF(COUNT(DISTINCT IF(role_name = 'מדריך', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מדריך', id, NULL)), COUNT(DISTINCT IF(role_name = 'מדריך', id, NULL)))) AS `מדריך`,
+  IF(COUNT(DISTINCT IF(role_name = 'מפקד הגמ״ר', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מפקד הגמ״ר', id, NULL)), COUNT(DISTINCT IF(role_name = 'מפקד הגמ״ר', id, NULL)))) AS `מפקד הגמ'ר`,
+  IF(COUNT(DISTINCT IF(role_name = 'חטיבה', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'חטיבה', id, NULL)), COUNT(DISTINCT IF(role_name = 'חטיבה', id, NULL)))) AS `חטיבה`,
+  IF(COUNT(DISTINCT IF(role_name = 'מנהל מבצעי', id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name = 'מנהל מבצעי', id, NULL)), COUNT(DISTINCT IF(role_name = 'מנהל מבצעי', id, NULL)))) AS `מנהל מבצעי`,
+  IF(COUNT(DISTINCT IF(role_name NOT IN UNNEST((SELECT names FROM known_roles)), id, NULL)) = 0, NULL,
+     FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2 AND role_name NOT IN UNNEST((SELECT names FROM known_roles)), id, NULL)), COUNT(DISTINCT IF(role_name NOT IN UNNEST((SELECT names FROM known_roles)), id, NULL)))) AS `תפקיד אחר`
+FROM base
+GROUP BY sort_group, city_key
+ORDER BY sort_group, city;
