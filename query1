@@ -3,19 +3,23 @@
 --  Type the city name in Hebrew between the quotes, then click Run.
 --  Example:   DECLARE CITY STRING DEFAULT 'חיפה';
 --  English also works (any case, e.g. 'Shahar').
---  Leave it empty ('') to see every city, plus "(all cities)" rows on top.
+--  Leave it empty ('') to see every city.
 -- =====================================================================
 DECLARE CITY STRING DEFAULT '';
 
 -- ---- nothing to edit below this line --------------------------------
 -- v2.0.0 adoption (gh issue #104) - per city, with a per-role breakdown.
 --
--- For every city:
---   * one "(all roles)" row with the city totals. Each user counts once.
---   * one row per role: how many of the city's users hold that role, how many
---     of them are on 2.0.0, and what share of the city's 2.0.0 users they are
---     (pct_of_city_v2_0_0).
--- The "(all cities)" rows on top give the same numbers across all cities.
+-- Row order:
+--   1. One "(all cities) / (all roles)" row: the grand total.
+--   2. Every city: an "(all roles)" row with the city totals (each user counts
+--      once), then one row per role, most 2.0.0 users first.
+--   3. At the end: "(all cities)" rows per role, across all cities.
+--
+-- pct_on_v2_0_0         = of this row's users, how many are on 2.0.0.
+-- pct_of_city_updaters  = of the city's 2.0.0 users, how many have this role.
+--                         Example: 90 updated in a city, 60 of them are
+--                         fighters -> the fighters row shows 66.7.
 --
 -- A user belongs to a city through a role with exactly one city
 -- (multi-city roles are skipped). Roles with the same name in different
@@ -58,31 +62,31 @@ v AS (
   WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId))
 ),
 grouped AS (
-  -- all cities, all roles
+  -- 1. grand total
   SELECT 0 AS sort_group, '(all cities)' AS city_key, '(all cities)' AS city_he, CAST(NULL AS STRING) AS city_en,
          '(all roles)' AS role_name, TRUE AS is_total,
          COUNT(DISTINCT id) AS total, COUNT(DISTINCT IF(on_v2, id, NULL)) AS on_v2
   FROM v
   HAVING TRIM(CITY) = ''
   UNION ALL
-  -- all cities, per role
-  SELECT 0, '(all cities)', '(all cities)', NULL, role_name, FALSE,
-         COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
-  FROM v
-  WHERE TRIM(CITY) = ''
-  GROUP BY role_name
-  UNION ALL
-  -- per city, all roles
+  -- 2a. per city, all roles
   SELECT 1, cityId, ANY_VALUE(city_he), ANY_VALUE(city_en), '(all roles)', TRUE,
          COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
   FROM v
   GROUP BY cityId
   UNION ALL
-  -- per city, per role
+  -- 2b. per city, per role
   SELECT 1, cityId, ANY_VALUE(city_he), ANY_VALUE(city_en), role_name, FALSE,
          COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
   FROM v
   GROUP BY cityId, role_name
+  UNION ALL
+  -- 3. all cities, per role (at the end)
+  SELECT 2, '(all cities)', '(all cities)', NULL, role_name, FALSE,
+         COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL))
+  FROM v
+  WHERE TRIM(CITY) = ''
+  GROUP BY role_name
 )
 SELECT
   city_he AS city,
@@ -93,6 +97,6 @@ SELECT
   ROUND(100 * SAFE_DIVIDE(on_v2, total), 1) AS pct_on_v2_0_0,
   IF(is_total, NULL,
      ROUND(100 * SAFE_DIVIDE(on_v2, MAX(IF(is_total, on_v2, NULL)) OVER (PARTITION BY city_key)), 1)
-  ) AS pct_of_city_v2_0_0
+  ) AS pct_of_city_updaters
 FROM grouped
 ORDER BY sort_group, city_he, city_key, is_total DESC, on_v2_0_0 DESC, role;
