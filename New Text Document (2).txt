@@ -1,0 +1,74 @@
+-- =====================================================================
+--  FILTER BY CITY
+--  Type the city name in Hebrew between the quotes, then click Run.
+--  Example:   DECLARE CITY STRING DEFAULT 'חיפה';
+--  English also works (any case, e.g. 'Shahar').
+--  Leave it empty ('') to see one row per city, plus an "(all cities)" row on top.
+-- =====================================================================
+DECLARE CITY STRING DEFAULT '';
+
+-- ---- nothing to edit below this line --------------------------------
+-- v2.0.0 adoption (gh issue #104) - myCity, per city AND role.
+-- One row per (city, role). The role is the one that puts the user in that city;
+-- roles with the same name in different tenants are merged.
+-- "(all cities)" rows: per role across all cities, plus an "(all roles)" total.
+-- Every role with exactly one city counts the user in that city, so a user with
+-- role1 in city1 and role2 in city2 shows up in both cities (once per city).
+-- Roles with several cities (multi-city roles) are skipped.
+-- "(all cities)" counts each user once, so city rows can add up to more than it.
+-- Only users on 1.0.46, 1.0.47 or 2.0.0 count; older versions and users with no
+-- version are left out, so pct = of the users on 1.0.46, 1.0.47 or 2.0.0, how many
+-- are on 2.0.0.
+
+IF TRIM(CITY) != '' AND NOT EXISTS (
+  SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  WHERE LOWER(TRIM(CITY)) IN (LOWER(hebrewName), LOWER(englishName), LOWER(cityId))
+) THEN
+  RAISE USING MESSAGE = FORMAT("City '%s' not found. Check the spelling (Hebrew name as shown in the app).", TRIM(CITY));
+END IF;
+
+WITH user_city AS (
+  SELECT DISTINCT
+    u.id,
+    r.cityIds[OFFSET(0)] AS cityId,
+    COALESCE(r.roleName, r.roleId, '(unknown role)') AS role_name,
+    STARTS_WITH(u.appVersion, '2.0.0') AS on_v2,
+    STARTS_WITH(u.appVersion, '1.0.47') AS on_v1047,
+    STARTS_WITH(u.appVersion, '1.0.46') AS on_v1046
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.users_latest` u, UNNEST(u.roles) r
+  WHERE NOT COALESCE(u.isDeleted, FALSE)
+    AND COALESCE(TRIM(u.appVersion), '') != ''
+    AND (STARTS_WITH(u.appVersion, '2.0.0') OR STARTS_WITH(u.appVersion, '1.0.47') OR STARTS_WITH(u.appVersion, '1.0.46'))
+    AND ARRAY_LENGTH(r.cityIds) = 1
+),
+v AS (
+  SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
+  FROM user_city uc
+  LEFT JOIN `mod-gem-ale-netzcore-prd-1.analytics.cities_latest` c USING (cityId)
+  WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId))
+),
+grouped AS (
+  SELECT '(all cities)' AS city_he, CAST(NULL AS STRING) AS city_en, '(all roles)' AS role_name, COUNT(DISTINCT id) AS total, COUNT(DISTINCT IF(on_v2, id, NULL)) AS on_v2, COUNT(DISTINCT IF(on_v1047, id, NULL)) AS on_v1047, COUNT(DISTINCT IF(on_v1046, id, NULL)) AS on_v1046, 0 AS sort_group
+  FROM v
+  HAVING TRIM(CITY) = ''
+  UNION ALL
+  SELECT '(all cities)', NULL, role_name, COUNT(DISTINCT id), COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT IF(on_v1047, id, NULL)), COUNT(DISTINCT IF(on_v1046, id, NULL)), 1
+  FROM v
+  WHERE TRIM(CITY) = ''
+  GROUP BY role_name
+  UNION ALL
+  SELECT city_he, ANY_VALUE(city_en), role_name, COUNT(*), COUNTIF(on_v2), COUNTIF(on_v1047), COUNTIF(on_v1046), 2
+  FROM v
+  GROUP BY city_he, role_name
+)
+SELECT
+  city_he AS city,
+  city_en,
+  role_name AS role,
+  total AS users_on_1_0_46_47_or_2_0_0,
+  on_v2 AS on_v2_0_0,
+  on_v1047 AS on_v1_0_47,
+  on_v1046 AS on_v1_0_46,
+  ROUND(100 * SAFE_DIVIDE(on_v2, total), 1) AS pct_on_v2_0_0
+FROM grouped
+ORDER BY sort_group, city_he, users_on_1_0_46_47_or_2_0_0 DESC, role;
