@@ -1,0 +1,100 @@
+-- =====================================================================
+--  FILTER BY CITY
+--  Type the city name in Hebrew between the quotes, then click Run.
+--  Example:   DECLARE CITY STRING DEFAULT 'חיפה';
+--  English also works (any case, e.g. 'Shahar').
+--  Leave it empty ('') to see every city, plus an "(all cities)" row on top.
+-- =====================================================================
+DECLARE CITY STRING DEFAULT '';
+
+-- ---- nothing to edit below this line --------------------------------
+-- v2.0.0 adoption (gh issue #104) - one row per city, one column per role.
+--
+-- Fixed columns: city, city_en, users_on_1_0_46_47_or_2_0_0, on_v2_0_0,
+-- pct_on_v2_0_0. Then one column per role: how many of the city's 2.0.0
+-- users have that role. Example: 90 updated in a city, 60 of them are
+-- fighters -> the "לוחם" column shows 60.
+-- Role columns are built from the data, so a new role gets a column on its
+-- own. Busiest roles come first. ״ in a role name becomes ' (BigQuery does
+-- not allow ״ in column names).
+--
+-- A user belongs to a city through a role with exactly one city
+-- (multi-city roles are skipped). Roles with the same name in different
+-- tenants are merged.
+-- A user with two roles in the same city counts once in on_v2_0_0 but in
+-- both role columns, so role columns can add up to more than on_v2_0_0.
+-- Only users on 1.0.46, 1.0.47 or 2.0.0 count; older versions and users with
+-- no version are left out.
+DECLARE role_cols STRING;
+
+IF TRIM(CITY) != '' AND NOT EXISTS (
+  SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  WHERE LOWER(TRIM(CITY)) IN (LOWER(hebrewName), LOWER(englishName), LOWER(cityId))
+) THEN
+  RAISE USING MESSAGE = FORMAT("City '%s' not found. Check the spelling (Hebrew name as shown in the app).", TRIM(CITY));
+END IF;
+
+CREATE TEMP TABLE v AS
+WITH cities AS (
+  -- one row per city, so the join below can never duplicate users
+  SELECT cityId, ANY_VALUE(hebrewName) AS hebrewName, ANY_VALUE(englishName) AS englishName
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  GROUP BY cityId
+),
+user_city AS (
+  SELECT DISTINCT
+    u.id,
+    r.cityIds[OFFSET(0)] AS cityId,
+    COALESCE(r.roleName, r.roleId, '(unknown role)') AS role_name,
+    STARTS_WITH(u.appVersion, '2.0.0') AS on_v2
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.users_latest` u, UNNEST(u.roles) r
+  WHERE NOT COALESCE(u.isDeleted, FALSE)
+    AND (STARTS_WITH(u.appVersion, '2.0.0')
+      OR STARTS_WITH(u.appVersion, '1.0.47')
+      OR STARTS_WITH(u.appVersion, '1.0.46'))
+    AND ARRAY_LENGTH(r.cityIds) = 1
+)
+SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
+FROM user_city uc
+LEFT JOIN cities c USING (cityId)
+WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId));
+
+-- One "COUNT(...) AS `role`" per role, busiest role first.
+SET role_cols = (
+  SELECT IFNULL(STRING_AGG(
+    FORMAT(",\n    COUNT(DISTINCT IF(on_v2 AND role_name = %T, id, NULL)) AS `%s`",
+           role_name,
+           REGEXP_REPLACE(REPLACE(REPLACE(role_name, '״', "'"), '"', "'"), r"[^\p{L}\p{M}\p{N} _'\-]", '')),
+    '' ORDER BY n_v2 DESC, role_name), '')
+  FROM (
+    SELECT role_name, COUNT(DISTINCT IF(on_v2, id, NULL)) AS n_v2
+    FROM v
+    GROUP BY role_name
+  )
+);
+
+EXECUTE IMMEDIATE FORMAT("""
+SELECT * EXCEPT (sort_group)
+FROM (
+  SELECT
+    0 AS sort_group,
+    '(all cities)' AS city,
+    CAST(NULL AS STRING) AS city_en,
+    COUNT(DISTINCT id) AS users_on_1_0_46_47_or_2_0_0,
+    COUNT(DISTINCT IF(on_v2, id, NULL)) AS on_v2_0_0,
+    ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1) AS pct_on_v2_0_0%s
+  FROM v
+  HAVING TRIM(@city) = ''
+  UNION ALL
+  SELECT
+    1,
+    ANY_VALUE(city_he),
+    ANY_VALUE(city_en),
+    COUNT(DISTINCT id),
+    COUNT(DISTINCT IF(on_v2, id, NULL)),
+    ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1)%s
+  FROM v
+  GROUP BY cityId
+)
+ORDER BY sort_group, city
+""", role_cols, role_cols) USING CITY AS city;
