@@ -1,0 +1,207 @@
+-- =====================================================================
+--  FILTER BY CITY
+--  Type the city name in Hebrew between the quotes, then click Run.
+--  Example:   DECLARE CITY STRING DEFAULT 'חיפה';
+--  English also works (any case, e.g. 'Shahar').
+--  Leave it empty ('') to see every city, plus an "(all cities)" row on top.
+-- =====================================================================
+DECLARE CITY STRING DEFAULT '';
+
+-- ---- nothing to edit below this line --------------------------------
+-- v2.0.0 adoption (gh issue #104) - one row per city, one column per role,
+-- with the names and phones of who has not updated yet.
+--
+-- on_v2_0_0_of_users = "updated/total" for the whole city: users on 2.0.0 out
+-- of the city's users (e.g. 8/10). pct_on_v2_0_0 is the same as a percent.
+-- on_v1_0_47 / on_v1_0_46 = how many of the city's users are on 1.0.47 / 1.0.46.
+-- Each role column is "updated/total" for that role in the city, followed by
+-- the users with that role who are NOT on 2.0.0 yet, as "name (phone)".
+-- e.g. in "רבש'צ":  6/10: ישראל ישראלי (0501234567), ...  = 10 in the city,
+-- 6 on 2.0.0, and the names of the other 4. "10/10" with no names = all
+-- updated. Empty = nobody in the city has that role.
+-- The first row, "(all cities)", is the total across all cities (counts only,
+-- no names).
+--
+-- The role list is fixed (BigQuery needs column names up front). A role that
+-- is not on the list is counted in the last column, "תפקיד אחר" (names there
+-- also show the role); if it is not empty, a new role was added and should
+-- get its own column here.
+-- ״ in a role name is written as ' in the column name (BigQuery does not
+-- allow ״ in column names).
+-- A user with two roles in the same city counts once in the city total but
+-- in both role columns, so role columns can add up to more than the total.
+--
+-- A user belongs to a city through a role with exactly one city
+-- (multi-city roles are skipped). Roles with the same name in different
+-- tenants are merged.
+-- Only users on 1.0.46, 1.0.47 or 2.0.0 count; older versions and users with
+-- no version are left out (so they are not in the names lists either).
+
+IF TRIM(CITY) != '' AND NOT EXISTS (
+  SELECT 1 FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  WHERE LOWER(TRIM(CITY)) IN (LOWER(hebrewName), LOWER(englishName), LOWER(cityId))
+) THEN
+  RAISE USING MESSAGE = FORMAT("City '%s' not found. Check the spelling (Hebrew name as shown in the app).", TRIM(CITY));
+END IF;
+
+WITH cities AS (
+  -- one row per city, so the join below can never duplicate users
+  SELECT cityId, ANY_VALUE(hebrewName) AS hebrewName, ANY_VALUE(englishName) AS englishName
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.cities_latest`
+  GROUP BY cityId
+),
+user_city AS (
+  SELECT DISTINCT
+    u.id,
+    CONCAT(COALESCE(NULLIF(TRIM(u.name), ''), '(no name)'), ' (',
+           COALESCE(NULLIF(TRIM(u.phone), ''), 'no phone'), ')') AS person,
+    r.cityIds[OFFSET(0)] AS cityId,
+    COALESCE(r.roleName, r.roleId, '(unknown role)') AS role_name,
+    STARTS_WITH(u.appVersion, '2.0.0') AS on_v2,
+    STARTS_WITH(u.appVersion, '1.0.47') AS on_v1047,
+    STARTS_WITH(u.appVersion, '1.0.46') AS on_v1046
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.users_latest` u, UNNEST(u.roles) r
+  WHERE NOT COALESCE(u.isDeleted, FALSE)
+    AND (STARTS_WITH(u.appVersion, '2.0.0')
+      OR STARTS_WITH(u.appVersion, '1.0.47')
+      OR STARTS_WITH(u.appVersion, '1.0.46'))
+    AND ARRAY_LENGTH(r.cityIds) = 1
+),
+v AS (
+  SELECT uc.*, COALESCE(c.hebrewName, uc.cityId) AS city_he, c.englishName AS city_en
+  FROM user_city uc
+  LEFT JOIN cities c USING (cityId)
+  WHERE TRIM(CITY) = '' OR LOWER(TRIM(CITY)) IN (LOWER(c.hebrewName), LOWER(c.englishName), LOWER(uc.cityId))
+),
+known_roles AS (
+  SELECT [
+      'לוחם',
+      'תושב',
+      'מפקד כיתת כוננות',
+      'סגן מפקד כיתת כוננות',
+      'חבר צח״י',
+      'סגן רבש״צ',
+      'צוות רפואי',
+      'חמליסט',
+      'רבש״צ - חמל',
+      'לוחם מקפיץ',
+      'מפקד מחלקת הגנה',
+      'רבש״צ',
+      'מפקד כיתת כוננות - חמל',
+      'סגן מפקד מחלקת הגנה',
+      'קלע',
+      'חילוץ והצלה',
+      'לוחם יחידת ניוד',
+      'משקב״ט מג״ב',
+      'מב״ס',
+      'שדכן',
+      'חמ״ל צח״י',
+      'חמ״ל יישובי',
+      'חמ״ל כיתת כוננות',
+      'פיקוד משטרה',
+      'לוחם חביר',
+      'מוקד',
+      'קב״ט מועצה',
+      'שומר',
+      'מ״פ',
+      'רבש״צ חביר',
+      'מפקד הגמ״ר צפייה',
+      'חפ״ק',
+      'מדריך',
+      'מפקד הגמ״ר',
+      'חטיבה',
+      'מנהל מבצעי'
+  ] AS names
+),
+-- every user once under their city, and once more under "(all cities)"
+base AS (
+  SELECT 1 AS sort_group, cityId AS city_key, city_he, city_en, id, person, on_v2, on_v1047, on_v1046, role_name FROM v
+  UNION ALL
+  SELECT 0, '(all cities)', '(all cities)', NULL, id, person, on_v2, on_v1047, on_v1046, role_name FROM v WHERE TRIM(CITY) = ''
+),
+-- city totals (each user once)
+totals AS (
+  SELECT
+    sort_group,
+    city_key,
+    ANY_VALUE(city_he) AS city,
+    ANY_VALUE(city_en) AS city_en,
+    FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)) AS on_v2_0_0_of_users,
+    COUNT(DISTINCT IF(on_v1047, id, NULL)) AS on_v1_0_47,
+    COUNT(DISTINCT IF(on_v1046, id, NULL)) AS on_v1_0_46,
+    ROUND(100 * SAFE_DIVIDE(COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)), 1) AS pct_on_v2_0_0
+  FROM base
+  GROUP BY sort_group, city_key
+),
+-- one cell per city and role: "updated/total: name (phone), name (phone), ..."
+role_cells AS (
+  SELECT
+    sort_group,
+    city_key,
+    role_col,
+    CONCAT(
+      FORMAT('%d/%d', COUNT(DISTINCT IF(on_v2, id, NULL)), COUNT(DISTINCT id)),
+      IF(sort_group = 0, '',
+         IFNULL(CONCAT(': ', STRING_AGG(DISTINCT IF(on_v2, NULL, label), ', ' ORDER BY IF(on_v2, NULL, label))), ''))
+    ) AS cell
+  FROM (
+    SELECT b.*,
+      IF(role_name IN UNNEST(k.names), role_name, 'תפקיד אחר') AS role_col,
+      IF(role_name IN UNNEST(k.names), person, CONCAT(person, ' - ', role_name)) AS label
+    FROM base b CROSS JOIN known_roles k
+  )
+  GROUP BY sort_group, city_key, role_col
+),
+pivoted AS (
+  SELECT * FROM role_cells
+  PIVOT (ANY_VALUE(cell) FOR role_col IN (
+    'לוחם' AS `לוחם`,
+    'תושב' AS `תושב`,
+    'מפקד כיתת כוננות' AS `מפקד כיתת כוננות`,
+    'סגן מפקד כיתת כוננות' AS `סגן מפקד כיתת כוננות`,
+    'חבר צח״י' AS `חבר צח'י`,
+    'סגן רבש״צ' AS `סגן רבש'צ`,
+    'צוות רפואי' AS `צוות רפואי`,
+    'חמליסט' AS `חמליסט`,
+    'רבש״צ - חמל' AS `רבש'צ - חמל`,
+    'לוחם מקפיץ' AS `לוחם מקפיץ`,
+    'מפקד מחלקת הגנה' AS `מפקד מחלקת הגנה`,
+    'רבש״צ' AS `רבש'צ`,
+    'מפקד כיתת כוננות - חמל' AS `מפקד כיתת כוננות - חמל`,
+    'סגן מפקד מחלקת הגנה' AS `סגן מפקד מחלקת הגנה`,
+    'קלע' AS `קלע`,
+    'חילוץ והצלה' AS `חילוץ והצלה`,
+    'לוחם יחידת ניוד' AS `לוחם יחידת ניוד`,
+    'משקב״ט מג״ב' AS `משקב'ט מג'ב`,
+    'מב״ס' AS `מב'ס`,
+    'שדכן' AS `שדכן`,
+    'חמ״ל צח״י' AS `חמ'ל צח'י`,
+    'חמ״ל יישובי' AS `חמ'ל יישובי`,
+    'חמ״ל כיתת כוננות' AS `חמ'ל כיתת כוננות`,
+    'פיקוד משטרה' AS `פיקוד משטרה`,
+    'לוחם חביר' AS `לוחם חביר`,
+    'מוקד' AS `מוקד`,
+    'קב״ט מועצה' AS `קב'ט מועצה`,
+    'שומר' AS `שומר`,
+    'מ״פ' AS `מ'פ`,
+    'רבש״צ חביר' AS `רבש'צ חביר`,
+    'מפקד הגמ״ר צפייה' AS `מפקד הגמ'ר צפייה`,
+    'חפ״ק' AS `חפ'ק`,
+    'מדריך' AS `מדריך`,
+    'מפקד הגמ״ר' AS `מפקד הגמ'ר`,
+    'חטיבה' AS `חטיבה`,
+    'מנהל מבצעי' AS `מנהל מבצעי`,
+    'תפקיד אחר' AS `תפקיד אחר`
+  ))
+)
+SELECT
+  t.city,
+  t.city_en,
+  t.on_v2_0_0_of_users,
+  t.on_v1_0_47,
+  t.on_v1_0_46,
+  t.pct_on_v2_0_0,
+  p.* EXCEPT (sort_group, city_key)
+FROM totals t
+LEFT JOIN pivoted p ON p.sort_group = t.sort_group AND p.city_key = t.city_key
+ORDER BY t.sort_group, t.city;
