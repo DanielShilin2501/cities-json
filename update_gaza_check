@@ -1,0 +1,48 @@
+-- בדיקה: כמה מ-68 יישובי אוגדת עזה נמצאו במערכת (אמור לצאת 68)
+DECLARE names ARRAY<STRING> DEFAULT [
+  'זיקים','יד מרדכי','כרמיה','נתיב העשרה','מבקיעים','גברעם','סעד','עלומים','זמרת','כפר מימון','שובה','שוקדה','תושיה','תקומה','בית הגדי','גבעולים','שרשרת','זרועה','יושיביה','מלילות','מעגלים','שיבולים','איבים','אור הנר','ארז','גבים','כפר עזה','מפלסים','נחל עוז','ניר עם','יכיני','ברור חיל','דורות','רוחמה','שדרות','בארי',
+  'נווה','ניר יצחק','ניר עוז','נירים','אבשלום','אוהד','בני נצרים','דקל','חולית','יבול','ישע','יתד','כיסופים','כרם שלום','מבטחים','מגן','סופה','עין הבשור','עין השלושה','עמיעוז','פרי גן','צאלים','צוחר','רעים','שדי אברהם','שדה ניצן','שלומית','תלמי אליהו','תלמי יוסף','גבולות','אורים','קרית חינוך מגן'
+];
+
+SELECT
+  COUNT(DISTINCT IF(c.cityId IS NOT NULL, name, NULL)) AS settlements_found,
+  STRING_AGG(IF(c.cityId IS NULL, name, NULL), ', ')   AS not_found
+FROM UNNEST(names) AS name
+LEFT JOIN `mod-gem-ale-netzcore-prd-1.analytics.cities_latest` AS c
+  ON c.hebrewName = name;
+
+
+
+
+-- הקפצות באוגדת עזה (חטיבה צפונית + דרומית, 68 יישובים) מתחילת 2026 – אמת מול תרגול
+DECLARE brigades ARRAY<STRUCT<brigade STRING, names ARRAY<STRING>>> DEFAULT [
+  STRUCT('חטיבה צפונית', ['זיקים','יד מרדכי','כרמיה','נתיב העשרה','מבקיעים','גברעם','סעד','עלומים','זמרת','כפר מימון','שובה','שוקדה','תושיה','תקומה','בית הגדי','גבעולים','שרשרת','זרועה','יושיביה','מלילות','מעגלים','שיבולים','איבים','אור הנר','ארז','גבים','כפר עזה','מפלסים','נחל עוז','ניר עם','יכיני','ברור חיל','דורות','רוחמה','שדרות','בארי']),
+  STRUCT('חטיבה דרומית', ['נווה','ניר יצחק','ניר עוז','נירים','אבשלום','אוהד','בני נצרים','דקל','חולית','יבול','ישע','יתד','כיסופים','כרם שלום','מבטחים','מגן','סופה','עין הבשור','עין השלושה','עמיעוז','פרי גן','צאלים','צוחר','רעים','שדי אברהם','שדה ניצן','שלומית','תלמי אליהו','תלמי יוסף','גבולות','אורים','קרית חינוך מגן'])
+];
+
+WITH settlements AS (
+  SELECT b.brigade, c.cityId
+  FROM UNNEST(brigades) AS b, UNNEST(b.names) AS name
+  JOIN `mod-gem-ale-netzcore-prd-1.analytics.cities_latest` AS c ON c.hebrewName = name
+),
+deploys AS (
+  SELECT s.brigade, COALESCE(e.isReal, TRUE) AS is_real
+  FROM `mod-gem-ale-netzcore-prd-1.analytics.emergencies_latest` AS e
+  JOIN settlements AS s USING (cityId)
+  WHERE e.createdAt >= TIMESTAMP('2026-01-01', 'Asia/Jerusalem')
+),
+counts AS (
+  SELECT brigade,
+         COUNTIF(is_real)     AS real_deploys,
+         COUNTIF(NOT is_real) AS drills,
+         COUNT(*)             AS total_deploys
+  FROM deploys
+  GROUP BY ROLLUP (brigade)
+)
+SELECT
+  IFNULL(brigade, 'סה״כ אוגדת עזה') AS brigade,
+  real_deploys,
+  drills,
+  total_deploys
+FROM counts
+ORDER BY brigade IS NULL, brigade;
