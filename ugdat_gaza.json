@@ -1,0 +1,16 @@
+[{
+  "brigade": "חטיבה דרומית",
+  "real_deploys": "38",
+  "drills": "673",
+  "total_deploys": "711"
+}, {
+  "brigade": "חטיבה צפונית",
+  "real_deploys": "8",
+  "drills": "1231",
+  "total_deploys": "1239"
+}, {
+  "brigade": "סה״כ אוגדת עזה",
+  "real_deploys": "46",
+  "drills": "1904",
+  "total_deploys": "1950"
+}]
